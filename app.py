@@ -41,7 +41,7 @@ from photo_agent.photo_index import PhotoIndex, record_image_bytes
 from photo_agent.categories import ALL, CATEGORIES, matches, needs_retag, options_for
 from photo_agent.pipeline import analyze, retag_old, split_names
 from photo_agent.search import search
-from photo_agent.storage import save_approved
+from photo_agent.storage import list_saved, read_saved, save_approved, saved_link
 from photo_agent.tagging import has_people, tags_to_text
 
 st.set_page_config(page_title="포토 정리 에이전트", page_icon="📷", layout="wide")
@@ -111,6 +111,22 @@ def load_records() -> list[dict]:
     return PhotoIndex(S).all()
 
 
+@st.cache_data(show_spinner=False, ttl=60)
+def load_saved() -> list[dict]:
+    return list_saved(S)
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def saved_thumb(ref: str, side: int = 480) -> Image.Image | None:
+    data = read_saved(S, ref)
+    if not data:
+        return None
+    from PIL import ImageOps
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    img.thumbnail((side, side))
+    return img
+
+
 def encode_jpeg(arr: np.ndarray) -> bytes:
     buf = io.BytesIO()
     show_bgr(arr, side=100_000).save(buf, format="JPEG", quality=95, subsampling=0)
@@ -144,7 +160,7 @@ with st.sidebar:
         ss.authed = False
         st.rerun()
 
-tab1, tab2, tab3 = st.tabs(["① 정리하기", "② 찾아보기", "③ 인물 등록"])
+tab1, tab2, tab3, tab4 = st.tabs(["① 정리하기", "② 찾아보기", "③ 인물 등록", "④ 전체 사진"])
 
 
 GAUGE_CSS = """
@@ -293,6 +309,7 @@ with tab1:
                 ss.decided[pid] = f"저장됨: {pair.original.name} / {pair.enhanced.name}"
                 ss.saved_files[pid] = encode_jpeg(res.image)
                 load_records.clear()
+                load_saved.clear()
                 st.rerun()
             if x2.button("🔄 다시 보정", key=f"re_{pid}", width="stretch"):
                 run_enhance([pid])
@@ -432,3 +449,73 @@ with tab3:
                 finally:
                     Path(tmp.name).unlink(missing_ok=True)
             st.write("등록된 인물:", ", ".join(people.load_people(S)) or "없음")
+
+
+# ---------------- ④ 전체 사진 ----------------
+@st.cache_data(show_spinner=False, ttl=1800)
+def cached_link(ref: str) -> str | None:
+    return saved_link(S, ref)
+
+
+def _download(col, label: str, ref: str, file_name: str, key: str) -> None:
+    if S.use_cloud:
+        url = cached_link(ref)
+        if url:
+            col.link_button(label, url, width="stretch")
+        else:
+            col.button(label, disabled=True, key=key, width="stretch")
+    else:
+        data = read_saved(S, ref)
+        col.download_button(label, data or b"", file_name=file_name, key=key,
+                            disabled=data is None, width="stretch")
+
+
+with tab4:
+    saved = load_saved()
+    top1, top2, top3, top4 = st.columns([2, 2, 2, 1])
+    top1.markdown(f"#### 저장한 사진 {len(saved)}쌍")
+    view = top2.radio("보기", ["보정본", "원본", "나란히"], horizontal=True, key="all_view")
+    order = top3.radio("정렬", ["최신순", "오래된순"], horizontal=True, key="all_order")
+    if top4.button("새로고침", width="stretch"):
+        load_saved.clear()
+        st.rerun()
+    name_q = st.text_input("파일 이름으로 찾기 (선택)", key="all_name", placeholder="예: 여행")
+
+    rows = saved if order == "최신순" else list(reversed(saved))
+    if name_q.strip():
+        rows = [r for r in rows if name_q.strip().lower() in (r.get("name") or "").lower()]
+
+    if not rows:
+        st.info("아직 승인 저장한 사진이 없습니다. ① 정리하기에서 보정 후 [승인 저장]을 누르면 여기에 모입니다."
+                if not saved else "조건에 맞는 사진이 없습니다.")
+    else:
+        per_page = 12
+        pages = (len(rows) - 1) // per_page + 1
+        page = st.number_input(f"페이지 (전체 {pages}쪽)", 1, pages, 1, key="all_page") if pages > 1 else 1
+        chunk = rows[(page - 1) * per_page: page * per_page]
+
+        ncol = 2 if view == "나란히" else 4
+        cols = st.columns(ncol)
+        for k, r in enumerate(chunk):
+            with cols[k % ncol]:
+                with st.container(border=True):
+                    if view == "나란히":
+                        c1, c2 = st.columns(2)
+                        for c, ref, cap in ((c1, r["original"], "원본"), (c2, r["enhanced"], "보정본")):
+                            img = saved_thumb(ref)
+                            if img is not None:
+                                c.image(img, caption=cap, width="stretch")
+                    else:
+                        img = saved_thumb(r["enhanced"] if view == "보정본" else r["original"])
+                        if img is not None:
+                            st.image(img, width="stretch")
+                        else:
+                            st.caption("(사진을 불러올 수 없음)")
+                    when = str(r.get("approved_at") or "")[:16].replace("T", " ")
+                    how = "AI 보정" if r.get("method") == "ai" else "기본 보정"
+                    st.caption(f"**{r.get('name', '')}**  \n{when} · {how}")
+                    stem = Path(r.get("name") or "photo").stem
+                    d1, d2 = st.columns(2)
+                    _download(d1, "원본", r["original"], r.get("name") or Path(r["original"]).name,
+                              f"all_o_{k}_{page}")
+                    _download(d2, "보정본", r["enhanced"], f"{stem}_enhanced.jpg", f"all_e_{k}_{page}")

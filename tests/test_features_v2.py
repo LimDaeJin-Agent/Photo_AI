@@ -46,6 +46,48 @@ def test_matches_and_dynamic_mood_options():
         {"tags": {k: "x" for k in ("subject", "environment", "gender", "age", "theme", "season", "time_of_day")}})
 
 
+def test_saved_list_newest_first_and_readable(tmp_path):
+    from photo_agent.enhance import basic_enhance
+    from photo_agent.ingest import load_bgr
+    from photo_agent.storage import list_saved, read_saved, save_approved
+    S = S_(tmp_path)
+    items = []
+    for n in ("첫번째.jpg", "두번째.jpg"):
+        p = S.root / "in" / n
+        save_bgr(scene(len(n)), p)
+        items.append(ingest_path(p, S))
+    for it in items:
+        save_approved(it, basic_enhance(load_bgr(it.path))[0], S, method="basic")
+    rows = list_saved(S)
+    assert [r["name"] for r in rows][0] in ("첫번째.jpg", "두번째.jpg") and len(rows) == 2
+    assert rows[0]["approved_at"] >= rows[1]["approved_at"]
+    assert read_saved(S, rows[0]["enhanced"])[:2] == b"\xff\xd8"   # JPEG
+    assert read_saved(S, "없는/파일.jpg") is None
+
+
+def test_app_all_photos_tab_renders(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from photo_agent.enhance import basic_enhance
+    from photo_agent.ingest import load_bgr
+    from photo_agent.storage import save_approved
+    for k, v in {"PHOTO_ROOT": str(tmp_path), "SUPABASE_URL": "", "SUPABASE_SERVICE_KEY": "",
+                 "APP_PASSWORD": "", "GEMINI_API_KEY": ""}.items():
+        monkeypatch.setenv(k, v)
+    S = S_(tmp_path)
+    p = S.root / "in" / "여행사진.jpg"
+    save_bgr(scene(9), p)
+    it = ingest_path(p, S)
+    save_approved(it, basic_enhance(load_bgr(it.path))[0], S, method="basic")
+
+    app = str(__import__("pathlib").Path(__file__).resolve().parent.parent / "app.py")
+    at = AppTest.from_file(app, default_timeout=60).run()
+    assert not at.exception
+    assert any("저장한 사진 1쌍" in m.value for m in at.markdown)
+    assert any("여행사진.jpg" in c.value for c in at.caption)
+    at.radio(key="all_view").set_value("나란히").run()
+    assert not at.exception
+
+
 def test_names_saved_kept_on_retag_and_searchable(tmp_path):
     S = S_(tmp_path)
     p = S.root / "in" / "a.jpg"

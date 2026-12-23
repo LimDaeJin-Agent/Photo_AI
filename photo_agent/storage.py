@@ -89,10 +89,43 @@ def save_approved(item: PhotoItem, enhanced: np.ndarray, settings: Settings,
 
 
 def list_saved(settings: Settings) -> list[dict]:
+    """승인 저장 기록 (최신 순). 'original'/'enhanced' 는 PC 경로 또는 Supabase Storage 키."""
     if settings.use_cloud:
         from . import cloud
-        return cloud.table(settings, "saved_pairs").select("*").order("approved_at", desc=True).execute().data or []
+        rows = cloud.table(settings, "saved_pairs").select("*").order("approved_at", desc=True).execute().data or []
+        for r in rows:
+            r.setdefault("original", r.get("original_key"))
+            r.setdefault("enhanced", r.get("enhanced_key"))
+        return rows
     if not settings.manifest_path.exists():
         return []
     with open(settings.manifest_path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        rows = [json.loads(line) for line in f if line.strip()]
+    rows = [r for r in rows if Path(r.get("enhanced", "")).exists() or Path(r.get("original", "")).exists()]
+    return sorted(rows, key=lambda r: r.get("approved_at", ""), reverse=True)
+
+
+def read_saved(settings: Settings, ref: str) -> bytes | None:
+    """저장된 사진 파일 바이트 (PC 경로 또는 Supabase 키)."""
+    if not ref:
+        return None
+    if settings.use_cloud:
+        from . import cloud
+        try:
+            return cloud.download(settings, ref)
+        except Exception:
+            return None
+    p = Path(ref)
+    return p.read_bytes() if p.exists() else None
+
+
+def saved_link(settings: Settings, ref: str, expires_sec: int = 3600) -> str | None:
+    """인터넷 모드: 1시간 동안 유효한 내려받기 주소. PC 모드에서는 None."""
+    if not (settings.use_cloud and ref):
+        return None
+    from . import cloud
+    try:
+        res = cloud.bucket(settings).create_signed_url(ref, expires_sec, {"download": True})
+        return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url")
+    except Exception:
+        return None
