@@ -1,0 +1,8 @@
+opencv-python-headless>=4.10,<5
+numpy>=2.0
+pillow>=11
+streamlit>=1.40
+google-genai>=1.0
+python-dotenv>=1.0
+supabase>=2.0
+pytest>=8

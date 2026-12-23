@@ -1,0 +1,278 @@
+"""포토 정리 에이전트 화면 (Streamlit).
+
+실행:  실행.bat  또는  .venv\\Scripts\\python.exe -m streamlit run app.py
+"""
+from __future__ import annotations
+
+import hmac
+import io
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import streamlit as st
+from PIL import Image
+
+from photo_agent import people
+from photo_agent.config import SUPPORTED_EXT, get_settings
+from photo_agent.enhance import enhance
+from photo_agent.ingest import PhotoItem, ingest_bytes, load_bgr
+from photo_agent.photo_index import PhotoIndex, record_image_bytes
+from photo_agent.pipeline import analyze
+from photo_agent.search import search
+from photo_agent.storage import save_approved
+from photo_agent.tagging import tags_to_text
+
+st.set_page_config(page_title="포토 정리 에이전트", page_icon="📷", layout="wide")
+
+
+def _load_secrets_into_env() -> None:
+    """Streamlit Cloud 의 Secrets 값을 환경변수로 옮긴다 (PC 에서는 .env 를 쓴다)."""
+    try:
+        items = dict(st.secrets)
+    except Exception:
+        return
+    for k, v in items.items():
+        if isinstance(v, (str, int, float)) and not os.getenv(k):
+            os.environ[k] = str(v)
+
+
+_load_secrets_into_env()
+S = get_settings()
+ss = st.session_state
+
+
+def _password_gate() -> None:
+    if not S.app_password or ss.get("authed"):
+        return
+    st.title("📷 포토 정리 에이전트")
+    with st.form("login"):
+        pw = st.text_input("접속 비밀번호", type="password")
+        ok = st.form_submit_button("들어가기", type="primary")
+    if ok:
+        if hmac.compare_digest(pw.encode(), S.app_password.encode()):
+            ss.authed = True
+            st.rerun()
+        st.error("비밀번호가 맞지 않습니다.")
+    st.stop()
+
+
+_password_gate()
+ss.setdefault("analysis", None)
+ss.setdefault("enhanced", {})     # pid -> EnhanceResult
+ss.setdefault("decided", {})      # pid -> "saved" | "skipped"
+ss.setdefault("skipped_files", [])
+ss.setdefault("saved_files", {})   # pid -> 보정본 JPEG 바이트 (내려받기용)
+
+
+@st.cache_data(show_spinner=False, max_entries=2000)
+def thumb(path: str, side: int = 360) -> Image.Image:
+    img = Image.open(path)
+    from PIL import ImageOps
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((side, side))
+    return img
+
+
+@st.cache_data(show_spinner=False, max_entries=2000)
+def record_thumb(pid: str, storage_key: str | None, path: str | None, side: int = 360) -> Image.Image | None:
+    data = record_image_bytes({"path": path, "storage_key": storage_key}, S)
+    if not data:
+        return None
+    from PIL import ImageOps
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    img.thumbnail((side, side))
+    return img
+
+
+@st.cache_data(show_spinner=False, ttl=60)
+def load_records() -> list[dict]:
+    return PhotoIndex(S).all()
+
+
+def encode_jpeg(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    show_bgr(arr, side=100_000).save(buf, format="JPEG", quality=95, subsampling=0)
+    return buf.getvalue()
+
+
+def show_bgr(arr: np.ndarray, side: int = 1400) -> Image.Image:
+    img = Image.fromarray(np.ascontiguousarray(arr[:, :, ::-1]))
+    img.thumbnail((side, side))
+    return img
+
+
+# ---------------- 사이드바 ----------------
+with st.sidebar:
+    st.header("설정")
+    if S.has_gemini:
+        st.success("Gemini 키 연결됨")
+        st.caption(f"보정 모델: {S.image_model}\n\n태그·검색 모델: {S.vision_model}")
+    else:
+        st.warning("Gemini 키 없음\n\n`Photo_A\\.env` 의 GEMINI_API_KEY 에 키를 넣고 다시 실행하세요. "
+                   "지금은 묶기·대표 선정·기본 보정만 동작합니다.")
+    threshold = st.slider("묶음 민감도 (높을수록 더 많이 묶음)", 0.10, 0.40, S.group_threshold, 0.01)
+    use_ai = st.toggle("AI 보정 사용 (Gemini)", value=S.has_gemini, disabled=not S.has_gemini)
+    extra = st.text_input("보정 요청 (선택)", placeholder="예: 조금 더 화사하게")
+    if S.use_cloud:
+        st.caption(f"저장 위치: Supabase Storage `{S.supabase_bucket}` 버킷\n\n"
+                   "원본: `original/날짜/`\n\n보정본: `enhanced/날짜/`")
+    else:
+        st.caption(f"저장 위치\n\n원본: `{S.original_dir}`\n\n보정본: `{S.enhanced_dir}`")
+    if S.app_password and st.button("잠그기"):
+        ss.authed = False
+        st.rerun()
+
+tab1, tab2, tab3 = st.tabs(["① 정리하기", "② 찾아보기", "③ 인물 등록"])
+
+
+def run_enhance(pids: list[str]) -> None:
+    a = ss.analysis
+    bar = st.progress(0.0, "보정 중")
+    for i, pid in enumerate(pids):
+        item: PhotoItem = a.items[pid]
+        bar.progress(i / len(pids), f"보정 중 {i + 1}/{len(pids)}: {item.name}")
+        ss.enhanced[pid] = enhance(load_bgr(item.path), S, use_ai=use_ai, extra_request=extra)
+        ss.decided.pop(pid, None)
+    bar.empty()
+
+
+# ---------------- ① 정리하기 ----------------
+with tab1:
+    files = st.file_uploader("사진을 여러 장 올려 주세요", accept_multiple_files=True,
+                             type=[e.lstrip(".") for e in SUPPORTED_EXT])
+    if st.button("🔍 분석 시작", type="primary", disabled=not files):
+        items, skipped = [], []
+        for f in files:
+            try:
+                items.append(ingest_bytes(f.name, f.getvalue(), S))
+            except ValueError as e:
+                skipped.append(str(e))
+        uniq = list({it.id: it for it in items}.values())
+        bar = st.progress(0.0, "시작")
+        ss.analysis = analyze(uniq, S, threshold=threshold, progress=lambda p, m: bar.progress(min(p, 1.0), m))
+        bar.empty()
+        load_records.clear()
+        ss.enhanced, ss.decided, ss.skipped_files, ss.saved_files = {}, {}, skipped, {}
+
+    a = ss.analysis
+    if a:
+        for msg in ss.skipped_files:
+            st.warning(f"건너뜀 — {msg}")
+        dup = sum(len(g.members) for g in a.groups if len(g.members) > 1)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("사진", len(a.items))
+        c2.metric("묶음", len(a.groups))
+        c3.metric("중복 묶음에 속한 사진", dup)
+
+        b1, b2 = st.columns(2)
+        if b1.button("⭐ 대표 사진 모두 보정"):
+            run_enhance([g.representative for g in a.groups])
+        if b2.button("모든 사진 보정"):
+            run_enhance(list(a.items))
+
+        st.subheader("1·2단계: 묶음과 대표 사진")
+        for g in a.groups:
+            title = f"묶음 {g.id + 1} — {len(g.members)}장" + ("" if len(g.members) > 1 else " (중복 없음)")
+            with st.expander(title, expanded=len(g.members) > 1):
+                ranked = sorted(g.members, key=lambda i: -g.scores[i].total)
+                cols = st.columns(min(5, len(ranked)))
+                for k, pid in enumerate(ranked):
+                    it, sc = a.items[pid], g.scores[pid]
+                    with cols[k % len(cols)]:
+                        star = "⭐ 대표  " if pid == g.representative else ""
+                        st.image(thumb(it.path), width="stretch")
+                        st.markdown(f"**{star}{sc.total:.2f}점**  \n{it.name}")
+                        if sc.reasons:
+                            st.caption(" · ".join(sc.reasons))
+                        cc1, cc2 = st.columns(2)
+                        if pid != g.representative and cc1.button("대표로", key=f"rep_{pid}"):
+                            g.representative = pid
+                            st.rerun()
+                        if cc2.button("보정", key=f"enh_{pid}"):
+                            run_enhance([pid])
+
+        pending = [pid for pid in ss.enhanced if pid not in ss.decided]
+        done = [pid for pid in ss.enhanced if pid in ss.decided]
+        if ss.enhanced:
+            st.subheader("3·4단계: 원본 | 보정본 비교")
+        for pid in pending:
+            it, res = a.items[pid], ss.enhanced[pid]
+            st.markdown(f"#### {it.name}")
+            (st.success if res.method == "ai" else st.info)(res.reason)
+            st.caption("적용: " + " → ".join(res.steps) + (f"  |  검사: {res.checks}" if res.checks else ""))
+            left, right = st.columns(2)
+            left.image(thumb(it.path, 1400), caption="원본", width="stretch")
+            right.image(show_bgr(res.image), caption="보정본", width="stretch")
+            x1, x2, x3 = st.columns(3)
+            if x1.button("✅ 승인 저장", key=f"ok_{pid}", type="primary", width="stretch"):
+                pair = save_approved(it, res.image, S, method=res.method, checks=res.checks)
+                ss.decided[pid] = f"저장됨: {pair.original.name} / {pair.enhanced.name}"
+                ss.saved_files[pid] = encode_jpeg(res.image)
+                load_records.clear()
+                st.rerun()
+            if x2.button("🔄 다시 보정", key=f"re_{pid}", width="stretch"):
+                run_enhance([pid])
+                st.rerun()
+            if x3.button("건너뛰기", key=f"skip_{pid}", width="stretch"):
+                ss.decided[pid] = "건너뜀"
+                st.rerun()
+            st.divider()
+        for pid in done:
+            it = a.items[pid]
+            d1, d2, d3 = st.columns([3, 1, 1])
+            d1.caption(f"{it.name} — {ss.decided[pid]}")
+            if pid in ss.saved_files:
+                d2.download_button("원본 받기", Path(it.path).read_bytes(), file_name=it.name,
+                                   key=f"dlo_{pid}", width="stretch")
+                d3.download_button("보정본 받기", ss.saved_files[pid],
+                                   file_name=f"{Path(it.name).stem}_enhanced.jpg", mime="image/jpeg",
+                                   key=f"dle_{pid}", width="stretch")
+
+
+# ---------------- ② 찾아보기 ----------------
+with tab2:
+    records = load_records()
+    st.caption(f"검색 대상: 지금까지 분석한 사진 {len(records)}장")
+    q = st.text_input("어떤 사진을 찾을까요?", placeholder="예: 바다에서 찍은 따뜻한 분위기 사진 / 엄마 나온 사진")
+    if st.button("찾기", type="primary") and q:
+        res = search(q, records, S)
+        label = {"gemini": "AI 검색", "keyword": "키워드 검색", "people": "인물 검색", "all": "전체"}[res.method]
+        st.write(f"**{len(res.ids)}장** 찾음 ({label}) {res.note}")
+        recs = {r["id"]: r for r in records}
+        cols = st.columns(4)
+        for k, pid in enumerate(res.ids):
+            r = recs[pid]
+            with cols[k % 4]:
+                img = record_thumb(pid, r.get("storage_key"), r.get("path"))
+                if img is not None:
+                    st.image(img, width="stretch")
+                st.caption((r.get("tags") or {}).get("caption") or r.get("name", ""))
+                with st.popover("태그"):
+                    st.write(tags_to_text(r.get("tags")) or "태그 없음")
+
+
+# ---------------- ③ 인물 등록 ----------------
+with tab3:
+    if not people.available(S):
+        st.info(
+            "인물 검색을 쓰려면 얼굴 모델 파일 2개를 `Photo_A\\models` 폴더에 넣어 주세요.\n\n"
+            "- face_detection_yunet_2023mar.onnx\n- face_recognition_sface_2021dec.onnx\n\n"
+            "github.com/opencv/opencv_zoo 저장소의 models 폴더에서 받을 수 있습니다. "
+            "넣은 뒤 사진을 다시 분석하면 인물 정보가 저장됩니다."
+        )
+    else:
+        name = st.text_input("이름 (예: 엄마)")
+        ref = st.file_uploader("얼굴이 1명만 나온 사진", type=["jpg", "jpeg", "png"], key="ref")
+        if st.button("등록", disabled=not (name and ref)):
+            with tempfile.NamedTemporaryFile(suffix=Path(ref.name).suffix, delete=False) as tmp:
+                tmp.write(ref.getvalue())
+            try:
+                n = people.register_person(name, tmp.name, S)
+                st.success(f"{name} 등록 완료 (얼굴 {n}장)")
+            except (ValueError, RuntimeError) as e:
+                st.error(str(e))
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        st.write("등록된 인물:", ", ".join(people.load_people(S)) or "없음")

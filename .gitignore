@@ -1,0 +1,18 @@
+# 비밀 값 — 절대 GitHub 에 올리지 않음
+.env
+.streamlit/secrets.toml
+배포용_secrets.toml
+
+# 가상환경·캐시
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 사진·데이터 (PC 모드 저장소)
+data/
+saved/
+models/*.onnx
+
+# 개인 사진 폴더
+PHOTO/
