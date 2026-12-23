@@ -15,10 +15,10 @@ SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 @dataclass
 class Settings:
-    root: Path = field(default_factory=lambda: Path(os.getenv("PHOTO_ROOT") or PROJECT_DIR))
+    root: Path = field(default_factory=lambda: Path((os.getenv("PHOTO_ROOT") or "").strip() or PROJECT_DIR))
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
-    image_model: str = field(default_factory=lambda: os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"))
-    vision_model: str = field(default_factory=lambda: os.getenv("GEMINI_VISION_MODEL", "gemini-3.6-flash"))
+    image_model: str = field(default_factory=lambda: os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image").strip())
+    vision_model: str = field(default_factory=lambda: os.getenv("GEMINI_VISION_MODEL", "gemini-3.6-flash").strip())
     # 중계 서비스(예: ucanai.kr)를 쓸 때의 주소와 API 버전. 비우면 Google 직접 연결
     gemini_base_url: str = field(default_factory=lambda: os.getenv("GOOGLE_GEMINI_BASE_URL", "").strip())
     gemini_api_version: str = field(default_factory=lambda: os.getenv("GEMINI_API_VERSION", "v1beta").strip())

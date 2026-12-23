@@ -78,13 +78,18 @@ def search(query: str, records: list[dict], settings: Settings, max_rows: int = 
     if not query:
         return SearchResult([r["id"] for r in records], "all")
 
-    # 1) 인물
+    # 1) 인물: 사용자가 사진마다 적은 이름(tags.names) + 얼굴 등록 인물
     people = load_people(settings)
-    named = [n for n in people if n in query]
+    typed = {n for r in records for n in ((r.get("tags") or {}).get("names") or [])}
+    named = [n for n in sorted(set(people) | typed, key=len, reverse=True) if n and n in query]
     cands = records
     if named:
-        cands = [r for r in records
-                 if set(named) <= set(people_in_photo(r.get("faces") or [], settings, people))]
+        def who(r: dict) -> set[str]:
+            found = set((r.get("tags") or {}).get("names") or [])
+            if people and r.get("faces"):
+                found |= set(people_in_photo(r["faces"], settings, people))
+            return found
+        cands = [r for r in records if set(named) <= who(r)]
         rest = query
         for n in named:
             rest = rest.replace(n, " ")

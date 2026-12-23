@@ -55,6 +55,10 @@ def _retry(fn, tries: int = 3):
             raise
         except Exception as e:  # 네트워크·일시 오류
             last = e
+            msg = str(e)
+            # 권한·모델 없음·잘못된 요청은 다시 해도 같으므로 바로 포기
+            if any(s in msg for s in ("400", "401", "403", "404", "access_denied", "not available")):
+                break
             time.sleep(1.5 * (i + 1))
     raise GeminiUnavailable(f"Gemini 호출 실패: {last}")
 

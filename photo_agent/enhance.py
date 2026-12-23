@@ -7,7 +7,11 @@ D. 이질감 검사 (guard.py): 탈락하면 기본 보정본을 사용
 """
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -16,6 +20,8 @@ from . import gemini_client, guard
 from .config import Settings
 from .gemini_client import GeminiUnavailable
 from .ingest import bgr_to_pil, pil_to_bgr
+
+Progress = Callable[[float, str], None]   # (보정률 0~1, 지금 하는 단계)
 
 AI_PROMPT = """You are a professional photo retoucher. Retouch this photo so it looks naturally better,
 as if taken with a better camera in better light.
@@ -87,21 +93,31 @@ def unsharp(bgr: np.ndarray, amount: float = 0.5, sigma: float = 1.2) -> np.ndar
     return cv2.addWeighted(bgr, 1 + amount, blur, -amount, 0)
 
 
-def basic_enhance(bgr: np.ndarray) -> tuple[np.ndarray, list[str]]:
+def basic_enhance(bgr: np.ndarray, progress: Progress | None = None,
+                  span: tuple[float, float] = (0.0, 1.0)) -> tuple[np.ndarray, list[str]]:
+    """기본 보정. progress(비율 0~1, 단계 이름)는 span 구간 안에서 보고한다."""
+    lo, hi = span
+    report = (lambda f, msg: progress(lo + (hi - lo) * f, msg)) if progress else (lambda f, msg: None)
     steps = []
+    report(0.0, "화이트밸런스 맞추는 중")
     out = white_balance(bgr)
     steps.append("화이트밸런스")
+    report(0.2, "노출 조정 중")
     out, gamma = auto_exposure(out)
     if gamma != 1.0:
         steps.append(f"노출 감마 {gamma:.2f}")
+    report(0.4, "대비 살리는 중")
     out = local_contrast(out)
     steps.append("대비(CLAHE)")
+    report(0.6, "노이즈 확인 중")
     sigma = estimate_noise(out)
     if sigma >= 4:
         out = denoise(out, sigma)
         steps.append(f"노이즈 제거(σ≈{sigma:.1f})")
+    report(0.8, "선명도 높이는 중")
     out = unsharp(out)
     steps.append("선명도")
+    report(1.0, "기본 보정 완료")
     return out, steps
 
 
@@ -117,27 +133,56 @@ def transfer_tone(base: np.ndarray, ai: np.ndarray) -> np.ndarray:
 
 
 # ---------------- 전체 ----------------
-def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_request: str = "") -> EnhanceResult:
-    basic, steps = basic_enhance(bgr)
+def _wait_with_progress(fn, progress: Progress | None, lo: float, hi: float, msg: str, tick: float = 0.25):
+    """오래 걸리는 호출(fn)을 별도 스레드에서 돌리며, 끝날 때까지 lo→hi 쪽으로 천천히 다가가게 보고한다."""
+    if progress is None:
+        return fn()
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(fn)
+        pct, start = lo, time.monotonic()
+        while True:
+            try:
+                return fut.result(timeout=tick)
+            except FutureTimeout:
+                pct += (hi - pct) * 0.08          # 끝을 모르므로 목표에 점점 가까워지기만 한다
+                progress(pct, f"{msg} ({time.monotonic() - start:.0f}초)")
+
+
+def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_request: str = "",
+            progress: Progress | None = None) -> EnhanceResult:
+    """progress(비율 0~1, 단계 이름) 로 사진 1장의 보정률을 알린다."""
+    done = (lambda msg: progress(1.0, msg)) if progress else (lambda msg: None)
+    ai_on = settings.has_gemini and use_ai
+    basic, steps = basic_enhance(bgr, progress, (0.0, 0.3 if ai_on else 0.95))
     if not settings.has_gemini:
+        done("완료 — 기본 보정")
         return EnhanceResult(basic, basic, "basic", "Gemini 키 없음 — 기본 보정만 적용", steps=steps)
     if not use_ai:
+        done("완료 — 기본 보정")
         return EnhanceResult(basic, basic, "basic", "AI 보정 꺼짐 — 기본 보정만 적용", steps=steps)
 
     prompt = AI_PROMPT + (f"\nUser request (apply only if it does not break the rules above): {extra_request}"
                           if extra_request.strip() else "")
     try:
-        ai_pil = gemini_client.edit_image(bgr_to_pil(basic), prompt, settings)
+        ai_pil = _wait_with_progress(lambda: gemini_client.edit_image(bgr_to_pil(basic), prompt, settings),
+                                     progress, 0.3, 0.85, "AI 리터칭 중")
     except GeminiUnavailable as e:
+        done("완료 — 기본 보정 (AI 실패)")
         return EnhanceResult(basic, basic, "basic", f"AI 보정 실패 — 기본 보정만 적용 ({e})", steps=steps)
     ai = pil_to_bgr(ai_pil)
 
+    if progress:
+        progress(0.88, "이질감 검사 중")
     base_small = cv2.resize(basic, (ai.shape[1], ai.shape[0]), interpolation=cv2.INTER_AREA) \
         if abs(basic.shape[1] / basic.shape[0] - ai.shape[1] / ai.shape[0]) <= 0.03 else basic
     g = guard.check(base_small, ai, settings)
     if not g.passed:
+        done("완료 — 기본 보정 (AI 결과 폐기)")
         return EnhanceResult(basic, basic, "basic", f"AI 결과 폐기: {g.reason}", g.checks, steps)
 
+    if progress:
+        progress(0.94, "원본 해상도로 톤 옮기는 중")
     final = transfer_tone(basic, ai)
     steps.append("AI 리터칭(톤 이식)")
+    done("완료 — AI 보정")
     return EnhanceResult(final, basic, "ai", "AI 보정 적용 (이질감 검사 통과)", g.checks, steps)

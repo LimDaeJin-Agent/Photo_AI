@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import hmac
+import html
 import io
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -19,10 +21,11 @@ from photo_agent.config import SUPPORTED_EXT, get_settings
 from photo_agent.enhance import enhance
 from photo_agent.ingest import PhotoItem, ingest_bytes, load_bgr
 from photo_agent.photo_index import PhotoIndex, record_image_bytes
-from photo_agent.pipeline import analyze
+from photo_agent.categories import ALL, CATEGORIES, matches, needs_retag, options_for
+from photo_agent.pipeline import analyze, retag_old, split_names
 from photo_agent.search import search
 from photo_agent.storage import save_approved
-from photo_agent.tagging import tags_to_text
+from photo_agent.tagging import has_people, tags_to_text
 
 st.set_page_config(page_title="포토 정리 에이전트", page_icon="📷", layout="wide")
 
@@ -127,15 +130,77 @@ with st.sidebar:
 tab1, tab2, tab3 = st.tabs(["① 정리하기", "② 찾아보기", "③ 인물 등록"])
 
 
+GAUGE_CSS = """
+<style>
+.pg-wrap{margin:6px 0 14px}
+.pg-head{display:flex;justify-content:space-between;font-size:0.92rem;margin-bottom:4px}
+.pg-head b{font-variant-numeric:tabular-nums}
+.pg-track{height:18px;border-radius:9px;background:#ECEFF3;overflow:hidden}
+.pg-fill{height:100%;border-radius:9px;transition:width .15s linear;
+  background-image:linear-gradient(45deg,rgba(255,255,255,.25) 25%,transparent 25%,transparent 50%,
+  rgba(255,255,255,.25) 50%,rgba(255,255,255,.25) 75%,transparent 75%,transparent);
+  background-size:24px 24px;animation:pg-move 0.8s linear infinite}
+.pg-done{animation:none}
+.pg-msg{font-size:0.8rem;color:#6B7280;margin-top:3px}
+@keyframes pg-move{from{background-position:0 0}to{background-position:24px 0}}
+</style>
+"""
+
+
+class Gauge:
+    """애니메이션 게이지: 목표값까지 1%씩 차오르며, 줄무늬가 흐른다."""
+
+    def __init__(self, title: str, color: str):
+        self.title, self.color, self.cur = title, color, 0.0
+        self.ph = st.empty()
+        self._draw(0.0, "대기 중")
+
+    def _draw(self, v: float, msg: str) -> None:
+        pct = int(round(v * 100))
+        done = " pg-done" if pct >= 100 else ""
+        self.ph.markdown(
+            f'<div class="pg-wrap"><div class="pg-head"><span>{self.title}</span><b>{pct}%</b></div>'
+            f'<div class="pg-track"><div class="pg-fill{done}" style="width:{pct}%;background-color:{self.color}">'
+            f'</div></div><div class="pg-msg">{html.escape(msg)}</div></div>', unsafe_allow_html=True)
+
+    def set(self, target: float, msg: str, animate: bool = True) -> None:
+        target = max(0.0, min(1.0, target))
+        if animate and target > self.cur:
+            n = max(1, min(15, int((target - self.cur) * 100)))
+            for k in range(1, n + 1):
+                self._draw(self.cur + (target - self.cur) * k / n, msg)
+                time.sleep(0.01)
+        self.cur = target
+        self._draw(target, msg)
+
+    def reset(self) -> None:
+        self.cur = 0.0
+
+
 def run_enhance(pids: list[str]) -> None:
     a = ss.analysis
-    bar = st.progress(0.0, "보정 중")
+    st.markdown(GAUGE_CSS, unsafe_allow_html=True)
+    holder = st.empty()
+    with holder.container(border=True):
+        st.markdown("**보정 진행 상황**")
+        total = Gauge("전체 진행", "#3B82F6")
+        photo = Gauge("현재 사진 보정률", "#10B981")
+    n = len(pids)
     for i, pid in enumerate(pids):
         item: PhotoItem = a.items[pid]
-        bar.progress(i / len(pids), f"보정 중 {i + 1}/{len(pids)}: {item.name}")
-        ss.enhanced[pid] = enhance(load_bgr(item.path), S, use_ai=use_ai, extra_request=extra)
+        photo.reset()
+
+        def on_progress(f: float, msg: str, i=i, item=item) -> None:
+            photo.set(f, f"{item.name} — {msg}")
+            total.set((i + f) / n, f"{i + 1} / {n}장 보정 중", animate=False)
+
+        on_progress(0.0, "시작")
+        ss.enhanced[pid] = enhance(load_bgr(item.path), S, use_ai=use_ai, extra_request=extra,
+                                   progress=on_progress)
         ss.decided.pop(pid, None)
-    bar.empty()
+    total.set(1.0, f"{n}장 보정 완료")
+    time.sleep(0.6)
+    holder.empty()
 
 
 # ---------------- ① 정리하기 ----------------
@@ -231,48 +296,122 @@ with tab1:
                                    key=f"dle_{pid}", width="stretch")
 
 
+def photo_grid(recs: list[dict], ncol: int = 4) -> None:
+    cols = st.columns(ncol)
+    for k, r in enumerate(recs):
+        with cols[k % ncol]:
+            img = record_thumb(r["id"], r.get("storage_key"), r.get("path"))
+            if img is not None:
+                st.image(img, width="stretch")
+            tags = r.get("tags") or {}
+            st.caption(tags.get("caption") or r.get("name", ""))
+            chips = [str(tags[k2]) for k2 in ("subject", "environment", "theme") if tags.get(k2)]
+            if tags.get("names"):
+                chips.insert(0, "👤 " + ", ".join(tags["names"]))
+            if chips:
+                st.caption(" · ".join(chips))
+            with st.popover("태그"):
+                st.write(tags_to_text(tags) or "태그 없음")
+
+
 # ---------------- ② 찾아보기 ----------------
 with tab2:
     records = load_records()
-    st.caption(f"검색 대상: 지금까지 분석한 사진 {len(records)}장")
-    q = st.text_input("어떤 사진을 찾을까요?", placeholder="예: 바다에서 찍은 따뜻한 분위기 사진 / 엄마 나온 사진")
-    if st.button("찾기", type="primary") and q:
-        res = search(q, records, S)
+    old = [r for r in records if needs_retag(r)]
+    head1, head2 = st.columns([3, 1])
+    head1.caption(f"검색 대상: 지금까지 분석한 사진 {len(records)}장")
+    if old and S.has_gemini and head2.button(f"분류 없는 사진 {len(old)}장 분류하기", width="stretch"):
+        bar = st.progress(0.0, "시작")
+        retag_old(S, progress=lambda p, m: bar.progress(min(p, 1.0), m))
+        bar.empty()
+        load_records.clear()
+        st.rerun()
+
+    st.markdown("**분류 기준으로 고르기**")
+    sel: dict[str, str] = {}
+    cat_cols = st.columns(4)
+    for k, (key, label, _) in enumerate(CATEGORIES):
+        opts = [ALL] + options_for(key, records)
+        sel[key] = cat_cols[k % 4].selectbox(label, opts, key=f"cat_{key}")
+    active = {k: v for k, v in sel.items() if v != ALL}
+    filtered = [r for r in records if matches(r, active)]
+
+    q = st.text_input("말로 더 좁히기 (선택)",
+                      placeholder="예: 바다에서 찍은 따뜻한 분위기 사진 / 엄마 나온 사진")
+    if st.button("찾기", type="primary"):
+        ss.search_q = q.strip()
+    query = ss.get("search_q", "")
+
+    if query:
+        res = search(query, filtered, S)
         label = {"gemini": "AI 검색", "keyword": "키워드 검색", "people": "인물 검색", "all": "전체"}[res.method]
-        st.write(f"**{len(res.ids)}장** 찾음 ({label}) {res.note}")
-        recs = {r["id"]: r for r in records}
-        cols = st.columns(4)
-        for k, pid in enumerate(res.ids):
-            r = recs[pid]
-            with cols[k % 4]:
-                img = record_thumb(pid, r.get("storage_key"), r.get("path"))
-                if img is not None:
-                    st.image(img, width="stretch")
-                st.caption((r.get("tags") or {}).get("caption") or r.get("name", ""))
-                with st.popover("태그"):
-                    st.write(tags_to_text(r.get("tags")) or "태그 없음")
+        recs = {r["id"]: r for r in filtered}
+        shown = [recs[i] for i in res.ids if i in recs]
+        st.write(f"**{len(shown)}장** 찾음 — \"{query}\" ({label}) {res.note}")
+    else:
+        shown = filtered
+        cond = ", ".join(f"{dict((k, l) for k, l, _ in CATEGORIES)[k]}={v}" for k, v in active.items())
+        st.write(f"**{len(shown)}장**" + (f" — {cond}" if cond else " — 전체"))
+    photo_grid(shown)
 
 
 # ---------------- ③ 인물 등록 ----------------
 with tab3:
-    if not people.available(S):
-        st.info(
-            "인물 검색을 쓰려면 얼굴 모델 파일 2개를 `Photo_A\\models` 폴더에 넣어 주세요.\n\n"
-            "- face_detection_yunet_2023mar.onnx\n- face_recognition_sface_2021dec.onnx\n\n"
-            "github.com/opencv/opencv_zoo 저장소의 models 폴더에서 받을 수 있습니다. "
-            "넣은 뒤 사진을 다시 분석하면 인물 정보가 저장됩니다."
-        )
+    st.markdown("#### 사진 속 사람 이름 적기")
+    st.caption("사람이 찍힌 사진만 모았습니다. 사진 아래 칸에 찍힌 사람 이름을 적고 [이름 저장]을 누르세요. "
+               "여러 명이면 쉼표로 구분합니다 (예: 엄마, 아빠). 저장한 이름은 ② 찾아보기에서 검색됩니다.")
+    all_recs = load_records()
+    person_recs = [r for r in all_recs if has_people(r.get("tags"))]
+    if not person_recs:
+        st.info("아직 사람이 찍힌 사진이 없습니다. ① 정리하기에서 사진을 올리고 분석해 주세요.")
     else:
-        name = st.text_input("이름 (예: 엄마)")
-        ref = st.file_uploader("얼굴이 1명만 나온 사진", type=["jpg", "jpeg", "png"], key="ref")
-        if st.button("등록", disabled=not (name and ref)):
-            with tempfile.NamedTemporaryFile(suffix=Path(ref.name).suffix, delete=False) as tmp:
-                tmp.write(ref.getvalue())
-            try:
-                n = people.register_person(name, tmp.name, S)
-                st.success(f"{name} 등록 완료 (얼굴 {n}장)")
-            except (ValueError, RuntimeError) as e:
-                st.error(str(e))
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
-        st.write("등록된 인물:", ", ".join(people.load_people(S)) or "없음")
+        with st.form("names_form"):
+            ncol = 4
+            cols = st.columns(ncol)
+            inputs: dict[str, str] = {}
+            for k, r in enumerate(person_recs):
+                with cols[k % ncol]:
+                    img = record_thumb(r["id"], r.get("storage_key"), r.get("path"))
+                    if img is not None:
+                        st.image(img, width="stretch")
+                    now = ", ".join((r.get("tags") or {}).get("names") or [])
+                    inputs[r["id"]] = st.text_input("이름", value=now, key=f"names_{r['id']}",
+                                                    placeholder="예: 엄마, 아빠", label_visibility="collapsed")
+            saved = st.form_submit_button("💾 이름 저장", type="primary")
+        if saved:
+            index = PhotoIndex(S)
+            changed = 0
+            for r in person_recs:
+                new = split_names(inputs[r["id"]])
+                if new != ((r.get("tags") or {}).get("names") or []):
+                    tags = dict(index.get(r["id"]).get("tags") or {})
+                    tags["names"] = new
+                    index.upsert(r["id"], tags=tags)
+                    changed += 1
+            index.save()
+            load_records.clear()
+            st.success(f"{changed}장의 이름을 저장했습니다." if changed else "바뀐 이름이 없습니다.")
+
+    st.divider()
+    with st.expander("얼굴 자동 인식으로 인물 등록 (선택, 얼굴 모델 필요)"):
+        if not people.available(S):
+            st.info(
+                "얼굴 자동 인식을 쓰려면 얼굴 모델 파일 2개를 `models` 폴더에 넣어 주세요.\n\n"
+                "- face_detection_yunet_2023mar.onnx\n- face_recognition_sface_2021dec.onnx\n\n"
+                "github.com/opencv/opencv_zoo 저장소의 models 폴더에서 받을 수 있습니다. "
+                "모델이 없어도 위에서 사진마다 이름을 적으면 이름 검색이 됩니다."
+            )
+        else:
+            name = st.text_input("이름 (예: 엄마)")
+            ref = st.file_uploader("얼굴이 1명만 나온 사진", type=["jpg", "jpeg", "png"], key="ref")
+            if st.button("등록", disabled=not (name and ref)):
+                with tempfile.NamedTemporaryFile(suffix=Path(ref.name).suffix, delete=False) as tmp:
+                    tmp.write(ref.getvalue())
+                try:
+                    n = people.register_person(name, tmp.name, S)
+                    st.success(f"{name} 등록 완료 (얼굴 {n}장)")
+                except (ValueError, RuntimeError) as e:
+                    st.error(str(e))
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+            st.write("등록된 인물:", ", ".join(people.load_people(S)) or "없음")
