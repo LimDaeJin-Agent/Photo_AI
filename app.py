@@ -142,15 +142,22 @@ def show_bgr(arr: np.ndarray, side: int = 1400) -> Image.Image:
 # ---------------- 사이드바 ----------------
 with st.sidebar:
     st.header("설정")
-    if S.has_gemini:
-        st.success("Gemini 키 연결됨")
-        st.caption(f"보정 모델: {S.image_model}\n\n태그·검색 모델: {S.vision_model}")
+    if S.ai_editor:
+        st.success(f"AI 보정: {S.ai_editor_label}")
     else:
-        st.warning("Gemini 키 없음\n\n`Photo_A\\.env` 의 GEMINI_API_KEY 에 키를 넣고 다시 실행하세요. "
-                   "지금은 묶기·대표 선정·기본 보정만 동작합니다.")
+        st.warning("AI 보정 키 없음 — 기본 보정만 합니다.\n\n"
+                   "무료 AI 보정은 CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN 을 넣으면 켜집니다.")
+    if S.has_gemini:
+        st.caption(f"태그·검색: Gemini {S.vision_model}")
+    else:
+        st.caption("태그·검색: Gemini 키 없음 (키워드 검색만)")
     threshold = st.slider("묶음 민감도 (높을수록 더 많이 묶음)", 0.10, 0.40, S.group_threshold, 0.01)
-    use_ai = st.toggle("AI 보정 사용 (Gemini)", value=S.has_gemini, disabled=not S.has_gemini)
-    extra = st.text_input("보정 요청 (선택)", placeholder="예: 조금 더 화사하게")
+    strength = st.slider("보정 강도", 0, 100, 60, 5,
+                         help="30 은 은은하게, 60 은 확실히 티 나게, 100 은 강하게") / 100
+    use_ai = st.toggle(f"AI 보정 사용", value=bool(S.ai_editor), disabled=not S.ai_editor)
+    extra = st.text_input("보정 요청 (선택)", placeholder="예: 화사하게, 따뜻하게, 선명하게",
+                          help="화사하게·밝게 / 따뜻하게·시원하게 / 생생하게 / 선명하게·부드럽게 는 "
+                               "AI 가 없어도 기본 보정에 반영됩니다.")
     if S.use_cloud:
         st.caption(f"저장 위치: Supabase Storage `{S.supabase_bucket}` 버킷\n\n"
                    "원본: `original/날짜/`\n\n보정본: `enhanced/날짜/`")
@@ -229,7 +236,7 @@ def run_enhance(pids: list[str]) -> None:
 
         on_progress(0.0, "시작")
         ss.enhanced[pid] = enhance(load_bgr(item.path), S, use_ai=use_ai, extra_request=extra,
-                                   progress=on_progress)
+                                   progress=on_progress, strength=strength)
         ss.decided.pop(pid, None)
     total.set(1.0, f"{n}장 보정 완료")
     time.sleep(0.6)

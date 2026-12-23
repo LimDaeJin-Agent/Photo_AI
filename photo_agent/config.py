@@ -23,6 +23,14 @@ class Settings:
     gemini_base_url: str = field(default_factory=lambda: os.getenv("GOOGLE_GEMINI_BASE_URL", "").strip())
     gemini_api_version: str = field(default_factory=lambda: os.getenv("GEMINI_API_VERSION", "v1beta").strip())
 
+    # AI 보정: Cloudflare Workers AI (무료 하루 약 80~100장)
+    cloudflare_account_id: str = field(default_factory=lambda: os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip())
+    cloudflare_api_token: str = field(default_factory=lambda: os.getenv("CLOUDFLARE_API_TOKEN", "").strip())
+    cloudflare_image_model: str = field(default_factory=lambda: os.getenv(
+        "CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b").strip())
+    # AI 보정에 쓸 곳: auto(Cloudflare 우선) | cloudflare | gemini
+    ai_provider: str = field(default_factory=lambda: os.getenv("AI_PROVIDER", "auto").strip().lower())
+
     # 인터넷 배포용: Supabase(DB+Storage). 비우면 PC 폴더에 저장
     supabase_url: str = field(default_factory=lambda: os.getenv("SUPABASE_URL", "").strip())
     supabase_key: str = field(default_factory=lambda: os.getenv("SUPABASE_SERVICE_KEY", "").strip())
@@ -52,6 +60,26 @@ class Settings:
     @property
     def has_gemini(self) -> bool:
         return bool(self.gemini_api_key)
+
+    @property
+    def has_cloudflare(self) -> bool:
+        return bool(self.cloudflare_account_id and self.cloudflare_api_token)
+
+    @property
+    def ai_editor(self) -> str | None:
+        """AI 보정에 실제로 쓸 곳: 'cloudflare' | 'gemini' | None(키 없음)."""
+        if self.ai_provider == "gemini":
+            return "gemini" if self.has_gemini else None
+        if self.ai_provider == "cloudflare":
+            return "cloudflare" if self.has_cloudflare else None
+        if self.has_cloudflare:
+            return "cloudflare"
+        return "gemini" if self.has_gemini else None
+
+    @property
+    def ai_editor_label(self) -> str:
+        return {"cloudflare": f"Cloudflare {self.cloudflare_image_model.split('/')[-1]}",
+                "gemini": f"Gemini {self.image_model}"}.get(self.ai_editor or "", "없음")
 
     @property
     def use_cloud(self) -> bool:

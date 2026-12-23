@@ -42,8 +42,9 @@ def structure_similarity(a: np.ndarray, b: np.ndarray, max_side: int = 512) -> f
     cxy = blur(x * y) - mx * my
     c = (0.03 * 255) ** 2 / 2
     s = (cxy + c) / (np.sqrt(vx * vy) + c)
-    # 거의 평평한 영역(하늘 등)은 구조 정보가 없으므로 제외
-    mask = (vx + vy) > 4.0
+    # 거의 평평한 영역(하늘 등)은 구조 항이 저절로 1 에 가까워져 '같다'로 잘못 세므로 제외.
+    # 기준을 안정화 상수 c 의 2배로 둬서, 작은 크기로 비교해도 실제 윤곽이 있는 곳만 본다.
+    mask = (vx + vy) > 2 * c
     return float(np.clip(s[mask].mean() if mask.any() else s.mean(), 0, 1))
 
 

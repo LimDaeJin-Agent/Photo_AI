@@ -1,7 +1,8 @@
 """기능 3: 자동 보정.
 
-A. 기본 보정 (로컬, 항상): 화이트밸런스 → 노출(감마) → 대비(CLAHE) → 노이즈 → 선명도
-B. AI 보정 (Gemini, 키가 있을 때): 기본 보정본을 자연스럽게 리터칭
+A. 기본 보정 (로컬, 무료, 항상): 화이트밸런스 → 레벨 → 노출 → 대비 → 자연 채도·색온도 → 노이즈 → 선명도
+   보정 강도(0~100%)와 '화사하게·따뜻하게·선명하게' 같은 요청을 반영
+B. AI 보정 (Cloudflare FLUX.2 또는 Gemini, 키가 있을 때): 기본 보정본을 자연스럽게 리터칭
 C. 톤 이식: AI 결과의 '색·톤 변화'만 원본 해상도에 옮겨 디테일 보존
 D. 이질감 검사 (guard.py): 탈락하면 기본 보정본을 사용
 """
@@ -32,6 +33,22 @@ composition, framing, crop, aspect ratio, background objects, text, or adding/re
 Do not apply filters, stylization, beauty smoothing, or HDR look. Keep it photorealistic.
 Return only the edited image."""
 
+# FLUX.2 용: 짧고 구체적인 편집 지시가 더 잘 듣는다
+FLUX_PROMPT = ("Professionally retouch this exact photo. Keep the same composition, framing, people, faces, "
+               "expressions, poses and every object exactly as they are. Only improve lighting, exposure, "
+               "white balance, color and clarity so it looks like a high-quality photo taken with a better "
+               "camera. Photorealistic, natural, no stylization, no added or removed objects.")
+
+STYLE_EN = {"bright": ("brighter and airier", "darker and moodier"),
+            "warm": ("warmer golden tones", "cooler blue tones"),
+            "sat": ("more vivid colors", "softer muted colors"),
+            "sharp": ("crisper details", "softer gentle look")}
+
+
+def _style_hint(request: str) -> str:
+    hints = [STYLE_EN[k][0 if v > 0 else 1] for k, v in parse_style(request).items() if v]
+    return (" Make it " + ", ".join(hints) + ".") if hints else ""
+
 
 @dataclass
 class EnhanceResult:
@@ -52,10 +69,10 @@ def white_balance(bgr: np.ndarray, strength: float = 0.6) -> np.ndarray:
     return np.clip(f * gains, 0, 255).astype(np.uint8)
 
 
-def auto_exposure(bgr: np.ndarray, target: float = 0.47) -> tuple[np.ndarray, float]:
+def auto_exposure(bgr: np.ndarray, target: float = 0.47, tolerance: float = 0.06) -> tuple[np.ndarray, float]:
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     mean = float(np.clip(gray.mean() / 255.0, 0.02, 0.98))
-    if abs(mean - target) < 0.06:
+    if abs(mean - target) < tolerance:
         return bgr, 1.0
     gamma = float(np.clip(np.log(target) / np.log(mean), 0.6, 1.6))
     lut = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)], dtype=np.uint8)
@@ -93,40 +110,123 @@ def unsharp(bgr: np.ndarray, amount: float = 0.5, sigma: float = 1.2) -> np.ndar
     return cv2.addWeighted(bgr, 1 + amount, blur, -amount, 0)
 
 
+def auto_levels(bgr: np.ndarray, strength: float) -> np.ndarray:
+    """밝기 범위를 0.5%~99.5% 기준으로 펼쳐 흐릿한(물 빠진) 느낌을 없앤다."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    lo, hi = np.percentile(gray, (0.5, 99.5))
+    if hi - lo < 30:
+        return bgr
+    f = (bgr.astype(np.float32) - lo) * (255.0 / (hi - lo))
+    out = np.clip(f, 0, 255)
+    return np.clip(bgr * (1 - strength) + out * strength, 0, 255).astype(np.uint8)
+
+
+def vibrance(bgr: np.ndarray, amount: float) -> np.ndarray:
+    """채도가 낮은 색을 더 많이 올리는 '자연 채도' (피부·하늘이 과해지지 않게)."""
+    if abs(amount) < 1e-3:
+        return bgr
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+    s = hsv[:, :, 1] / 255.0
+    s = np.clip(s + amount * s * (1 - s) * 1.6, 0, 1)
+    hsv[:, :, 1] = s * 255
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def warmth(bgr: np.ndarray, amount: float) -> np.ndarray:
+    """+ 따뜻하게(노랑·빨강 쪽), - 시원하게(파랑 쪽)."""
+    if abs(amount) < 1e-3:
+        return bgr
+    f = bgr.astype(np.float32)
+    f[:, :, 2] *= 1 + amount        # R
+    f[:, :, 0] *= 1 - amount        # B
+    return np.clip(f, 0, 255).astype(np.uint8)
+
+
+STYLE_WORDS = {
+    "bright": (["화사", "밝게", "밝은", "환하게", "환한", "bright"], ["어둡게", "어두운", "차분하게"]),
+    "warm": (["따뜻", "따듯", "노을", "warm"], ["시원", "차갑", "청량", "cool"]),
+    "sat": (["생생", "선명한 색", "채도", "쨍", "vivid", "화사"], ["흐리게", "빈티지", "담백", "채도 낮"]),
+    "sharp": (["선명", "또렷", "sharp", "디테일"], ["부드럽", "뽀샤", "soft"]),
+}
+
+
+def parse_style(request: str) -> dict[str, int]:
+    """보정 요청 글에서 방향을 읽는다. 예: '조금 더 화사하고 따뜻하게' → bright+1, warm+1, sat+1."""
+    text = (request or "").lower()
+    out = {}
+    for key, (up, down) in STYLE_WORDS.items():
+        v = sum(w in text for w in up) - sum(w in text for w in down)
+        out[key] = int(np.clip(v, -1, 1))
+    return out
+
+
 def basic_enhance(bgr: np.ndarray, progress: Progress | None = None,
-                  span: tuple[float, float] = (0.0, 1.0)) -> tuple[np.ndarray, list[str]]:
-    """기본 보정. progress(비율 0~1, 단계 이름)는 span 구간 안에서 보고한다."""
+                  span: tuple[float, float] = (0.0, 1.0), strength: float = 0.6,
+                  request: str = "") -> tuple[np.ndarray, list[str]]:
+    """기본 보정 (로컬, 무료).
+
+    strength 0~1: 보정 강도. 0.3 은 은은하게, 0.6 은 확실히 티 나게, 1.0 은 강하게.
+    request: '화사하게·따뜻하게·시원하게·선명하게·부드럽게·생생하게' 같은 요청을 반영.
+    progress(비율 0~1, 단계 이름)는 span 구간 안에서 보고한다.
+    """
     lo, hi = span
     report = (lambda f, msg: progress(lo + (hi - lo) * f, msg)) if progress else (lambda f, msg: None)
-    steps = []
+    s = float(np.clip(strength, 0.0, 1.0))
+    st = parse_style(request)
+    steps = [f"강도 {round(s * 100)}%"]
+
     report(0.0, "화이트밸런스 맞추는 중")
-    out = white_balance(bgr)
+    out = white_balance(bgr, strength=0.15 + 0.65 * s)
     steps.append("화이트밸런스")
-    report(0.2, "노출 조정 중")
-    out, gamma = auto_exposure(out)
+
+    report(0.15, "밝기 범위 펼치는 중")
+    out = auto_levels(out, strength=0.1 + 0.8 * s)
+    steps.append("레벨")
+
+    report(0.3, "노출 조정 중")
+    target = 0.47 + 0.07 * st["bright"]
+    out, gamma = auto_exposure(out, target=target, tolerance=0.06 * (1 - s) + 0.015)
     if gamma != 1.0:
         steps.append(f"노출 감마 {gamma:.2f}")
-    report(0.4, "대비 살리는 중")
-    out = local_contrast(out)
+
+    report(0.45, "대비 살리는 중")
+    out = local_contrast(out, clip=1.2 + 1.8 * s, blend=0.15 + 0.7 * s)
     steps.append("대비(CLAHE)")
-    report(0.6, "노이즈 확인 중")
+
+    report(0.6, "색감 다듬는 중")
+    vib = 0.02 + 0.33 * s + 0.25 * st["sat"]
+    out = vibrance(out, vib)
+    steps.append(f"자연 채도 {vib:+.2f}")
+    if st["warm"]:
+        out = warmth(out, 0.06 * st["warm"])
+        steps.append("따뜻하게" if st["warm"] > 0 else "시원하게")
+
+    report(0.72, "노이즈 확인 중")
     sigma = estimate_noise(out)
     if sigma >= 4:
-        out = denoise(out, sigma)
+        k = 0.3 + 0.7 * s                                   # 강도가 낮으면 노이즈 제거도 살짝만
+        out = cv2.addWeighted(denoise(out, sigma), k, out, 1 - k, 0)
         steps.append(f"노이즈 제거(σ≈{sigma:.1f})")
-    report(0.8, "선명도 높이는 중")
-    out = unsharp(out)
-    steps.append("선명도")
+
+    report(0.86, "선명도 높이는 중")
+    amount = (0.1 + 0.9 * s) * (1 + 0.5 * st["sharp"])
+    if st["sharp"] < 0:
+        soft = cv2.GaussianBlur(out, (0, 0), 2.0)
+        out = cv2.addWeighted(out, 0.75, soft, 0.25, 0)
+        steps.append("부드럽게")
+    else:
+        out = unsharp(out, amount=amount)
+        steps.append(f"선명도 {amount:.2f}")
     report(1.0, "기본 보정 완료")
     return out, steps
 
 
 # ---------------- C. 톤 이식 ----------------
-def transfer_tone(base: np.ndarray, ai: np.ndarray) -> np.ndarray:
-    """AI 결과의 저주파(색·톤) 변화만 base 해상도에 더한다."""
+def transfer_tone(base: np.ndarray, ai: np.ndarray, sigma_frac: float = 150.0) -> np.ndarray:
+    """AI 결과의 저주파(색·톤) 변화만 base 해상도에 더한다. sigma_frac 이 작을수록 더 굵은 변화만 옮긴다."""
     ah, aw = ai.shape[:2]
     base_small = cv2.resize(base, (aw, ah), interpolation=cv2.INTER_AREA).astype(np.float32)
-    sigma = max(2.0, min(ah, aw) / 150.0)
+    sigma = max(2.0, min(ah, aw) / sigma_frac)
     delta = cv2.GaussianBlur(ai.astype(np.float32), (0, 0), sigma) - cv2.GaussianBlur(base_small, (0, 0), sigma)
     delta_full = cv2.resize(delta, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_CUBIC)
     return np.clip(base.astype(np.float32) + delta_full, 0, 255).astype(np.uint8)
@@ -148,24 +248,43 @@ def _wait_with_progress(fn, progress: Progress | None, lo: float, hi: float, msg
                 progress(pct, f"{msg} ({time.monotonic() - start:.0f}초)")
 
 
+def _call_ai(editor: str, basic: np.ndarray, request: str, settings: Settings):
+    if editor == "cloudflare":
+        from . import cloudflare_client
+        prompt = FLUX_PROMPT + _style_hint(request)
+        return cloudflare_client.edit_image(bgr_to_pil(basic), prompt, settings)
+    prompt = AI_PROMPT + (f"\nUser request (apply only if it does not break the rules above): {request}"
+                          if request.strip() else "")
+    return gemini_client.edit_image(bgr_to_pil(basic), prompt, settings)
+
+
+def _shrink(arr: np.ndarray, long_side: int) -> np.ndarray:
+    scale = long_side / max(arr.shape[:2])
+    if scale >= 1:
+        return arr
+    return cv2.resize(arr, (int(arr.shape[1] * scale), int(arr.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+
+
 def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_request: str = "",
-            progress: Progress | None = None) -> EnhanceResult:
-    """progress(비율 0~1, 단계 이름) 로 사진 1장의 보정률을 알린다."""
+            progress: Progress | None = None, strength: float = 0.6) -> EnhanceResult:
+    """사진 1장 보정. strength 0~1 = 보정 강도, extra_request = '화사하게' 같은 요청.
+    progress(비율 0~1, 단계 이름) 로 보정률을 알린다."""
     done = (lambda msg: progress(1.0, msg)) if progress else (lambda msg: None)
-    ai_on = settings.has_gemini and use_ai
-    basic, steps = basic_enhance(bgr, progress, (0.0, 0.3 if ai_on else 0.95))
-    if not settings.has_gemini:
+    editor = settings.ai_editor
+    ai_on = bool(editor) and use_ai
+    basic, steps = basic_enhance(bgr, progress, (0.0, 0.3 if ai_on else 0.95),
+                                 strength=strength, request=extra_request)
+    if not editor:
         done("완료 — 기본 보정")
-        return EnhanceResult(basic, basic, "basic", "Gemini 키 없음 — 기본 보정만 적용", steps=steps)
+        return EnhanceResult(basic, basic, "basic", "AI 보정 키 없음 — 기본 보정만 적용", steps=steps)
     if not use_ai:
         done("완료 — 기본 보정")
         return EnhanceResult(basic, basic, "basic", "AI 보정 꺼짐 — 기본 보정만 적용", steps=steps)
 
-    prompt = AI_PROMPT + (f"\nUser request (apply only if it does not break the rules above): {extra_request}"
-                          if extra_request.strip() else "")
+    label = settings.ai_editor_label
     try:
-        ai_pil = _wait_with_progress(lambda: gemini_client.edit_image(bgr_to_pil(basic), prompt, settings),
-                                     progress, 0.3, 0.85, "AI 리터칭 중")
+        ai_pil = _wait_with_progress(lambda: _call_ai(editor, basic, extra_request, settings),
+                                     progress, 0.3, 0.85, f"AI 리터칭 중 ({label})")
     except GeminiUnavailable as e:
         done("완료 — 기본 보정 (AI 실패)")
         return EnhanceResult(basic, basic, "basic", f"AI 보정 실패 — 기본 보정만 적용 ({e})", steps=steps)
@@ -175,14 +294,18 @@ def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_requ
         progress(0.88, "이질감 검사 중")
     base_small = cv2.resize(basic, (ai.shape[1], ai.shape[0]), interpolation=cv2.INTER_AREA) \
         if abs(basic.shape[1] / basic.shape[0] - ai.shape[1] / ai.shape[0]) <= 0.03 else basic
-    g = guard.check(base_small, ai, settings)
+    # Cloudflare 는 512px 미만 사진을 받아 다시 그리므로, 그 해상도에서 구도·얼굴이 같은지만 본다
+    check_side = 384 if editor == "cloudflare" else 768
+    g = guard.check(_shrink(base_small, check_side), _shrink(ai, check_side), settings)
     if not g.passed:
         done("완료 — 기본 보정 (AI 결과 폐기)")
         return EnhanceResult(basic, basic, "basic", f"AI 결과 폐기: {g.reason}", g.checks, steps)
 
     if progress:
         progress(0.94, "원본 해상도로 톤 옮기는 중")
-    final = transfer_tone(basic, ai)
-    steps.append("AI 리터칭(톤 이식)")
+    toned = transfer_tone(basic, ai, sigma_frac=100.0 if editor == "cloudflare" else 150.0)
+    mix = 0.5 + 0.5 * float(np.clip(strength, 0, 1))      # 강도가 낮으면 AI 효과도 덜
+    final = cv2.addWeighted(toned, mix, basic, 1 - mix, 0)
+    steps.append(f"AI 리터칭 {label} (톤 이식 {round(mix * 100)}%)")
     done("완료 — AI 보정")
-    return EnhanceResult(final, basic, "ai", "AI 보정 적용 (이질감 검사 통과)", g.checks, steps)
+    return EnhanceResult(final, basic, "ai", f"AI 보정 적용 — {label} (이질감 검사 통과)", g.checks, steps)
