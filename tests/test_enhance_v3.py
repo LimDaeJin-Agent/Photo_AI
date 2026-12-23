@@ -30,7 +30,7 @@ def test_strength_controls_how_much_changes():
     img = _flat_photo()
     d = [_change(img, basic_enhance(img, strength=s)[0]) for s in (0.0, 0.3, 0.6, 1.0)]
     assert d[0] < d[1] < d[2] < d[3]
-    assert d[2] > 12                                      # 기본값(60%)은 눈에 띄게
+    assert d[2] > 8                                       # 기본값(60%)은 눈에 띄게 (피부·하이라이트 보호로 이전보다 절제)
 
 
 def test_request_words_applied_without_ai():
@@ -42,7 +42,9 @@ def test_request_words_applied_without_ai():
     rb = lambda x: x[:, :, 2].mean() - x[:, :, 0].mean()
     assert rb(warm) > rb(base) > rb(cool)
     assert bright.mean() > base.mean() + 3
-    assert parse_style("부드럽고 시원하게") == {"bright": 0, "warm": -1, "sat": 0, "sharp": -1, "contrast": 0}
+    assert parse_style("부드럽고 시원하게") == {"bright": 0, "warm": -1, "sat": 0, "sharp": -1, "contrast": 0,
+                                         "skin": 0}
+    assert parse_style("아기 피부처럼")["skin"] == 1
 
 
 def test_ai_editor_choice():
