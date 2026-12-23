@@ -16,7 +16,24 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
-from photo_agent import people
+
+def _reload_if_code_changed() -> None:
+    """GitHub 에서 새 코드가 들어오면 app.py 만 새로 읽히고 photo_agent 모듈은 예전 것이 남는다.
+    photo_agent 파일 수정 시각이 바뀌었으면 예전 모듈을 지워 새로 불러오게 한다."""
+    import sys
+    pkg = Path(__file__).resolve().parent / "photo_agent"
+    stamp = max((p.stat().st_mtime for p in pkg.glob("*.py")), default=0.0)
+    loaded = sys.modules.get("photo_agent")
+    if loaded is not None and getattr(loaded, "_code_stamp", None) != stamp:
+        for name in [m for m in sys.modules if m == "photo_agent" or m.startswith("photo_agent.")]:
+            del sys.modules[name]
+    import photo_agent
+    photo_agent._code_stamp = stamp
+
+
+_reload_if_code_changed()
+
+from photo_agent import people  # noqa: E402
 from photo_agent.config import SUPPORTED_EXT, get_settings
 from photo_agent.enhance import enhance
 from photo_agent.ingest import PhotoItem, ingest_bytes, load_bgr
