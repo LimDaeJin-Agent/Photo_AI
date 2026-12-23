@@ -42,6 +42,7 @@ from photo_agent.categories import ALL, CATEGORIES, matches, needs_retag, option
 from photo_agent.pipeline import analyze, retag_old, split_names
 from photo_agent.search import search
 from photo_agent.storage import list_saved, read_saved, save_approved, saved_link
+from photo_agent.style_intent import Interpretation, interpret
 from photo_agent.tagging import has_people, tags_to_text
 
 st.set_page_config(page_title="포토 정리 에이전트", page_icon="📷", layout="wide")
@@ -106,6 +107,16 @@ def record_thumb(pid: str, storage_key: str | None, path: str | None, side: int 
     return img
 
 
+@st.cache_data(show_spinner="요청 해석 중…", max_entries=300)
+def understand(text: str) -> Interpretation:
+    return interpret(text, S)
+
+
+def current_style() -> dict | None:
+    text = ss.get("req_text", "")
+    return understand(text).style if text.strip() else None
+
+
 @st.cache_data(show_spinner=False, ttl=60)
 def load_records() -> list[dict]:
     return PhotoIndex(S).all()
@@ -155,9 +166,28 @@ with st.sidebar:
     strength = st.slider("보정 강도", 0, 100, 60, 5,
                          help="30 은 은은하게, 60 은 확실히 티 나게, 100 은 강하게") / 100
     use_ai = st.toggle(f"AI 보정 사용", value=bool(S.ai_editor), disabled=not S.ai_editor)
-    extra = st.text_input("보정 요청 (선택)", placeholder="예: 화사하게, 따뜻하게, 선명하게",
-                          help="화사하게·밝게 / 따뜻하게·시원하게 / 생생하게 / 선명하게·부드럽게 는 "
-                               "AI 가 없어도 기본 보정에 반영됩니다.")
+    rq1, rq2 = st.columns([3, 1], vertical_alignment="bottom")
+    extra = rq1.text_input("보정 요청 (선택)", placeholder="예: 노을 진 느낌으로", key="req_text",
+                           help="'화사하게·따뜻하게' 같은 단어는 바로, '사진이 칙칙해'·'필름 카메라 감성' 같은 "
+                                "문장은 의미 유사도 검색으로 해석해 반영합니다. AI 가 없어도 기본 보정에 적용됩니다.")
+    if rq2.button("적용", type="primary", width="stretch", disabled=not extra.strip()):
+        ss.applied_text = extra
+        ss.apply_pending = True
+    if extra.strip():
+        it = understand(extra)
+        if ss.get("applied_text") != extra:
+            st.caption("[적용]을 누르면 이 요청으로 사진을 다시 보정합니다.")
+        if it.understood:
+            st.success(f"이해한 내용: {it.summary()}")
+            detail = it.note
+            if it.matches:
+                detail += " — " + ", ".join(f"'{p}' {s:.2f}" for p, s in it.matches)
+            st.caption(detail)
+        else:
+            st.warning(it.note)
+            if it.matches:
+                st.caption("혹시 이런 뜻인가요? " + " / ".join(f"'{p}'" for p, _ in it.matches)
+                           + "\n\n이렇게 더 구체적으로 써 보세요: 밝게, 따뜻하게, 시원하게, 생생하게, 선명하게, 부드럽게")
     if S.use_cloud:
         st.caption(f"저장 위치: Supabase Storage `{S.supabase_bucket}` 버킷\n\n"
                    "원본: `original/날짜/`\n\n보정본: `enhanced/날짜/`")
@@ -236,7 +266,7 @@ def run_enhance(pids: list[str]) -> None:
 
         on_progress(0.0, "시작")
         ss.enhanced[pid] = enhance(load_bgr(item.path), S, use_ai=use_ai, extra_request=extra,
-                                   progress=on_progress, strength=strength)
+                                   progress=on_progress, strength=strength, style=current_style())
         ss.decided.pop(pid, None)
     total.set(1.0, f"{n}장 보정 완료")
     time.sleep(0.6)
@@ -262,7 +292,15 @@ with tab1:
         ss.enhanced, ss.decided, ss.skipped_files, ss.saved_files = {}, {}, skipped, {}
 
     a = ss.analysis
+    if ss.get("apply_pending") and not a:
+        ss.apply_pending = False
+        st.info("보정 요청을 저장했습니다. 사진을 올리고 [분석 시작] 후 보정하면 이 요청이 적용됩니다.")
     if a:
+        if ss.pop("apply_pending", False):
+            # 비교 중인(아직 승인 안 한) 사진이 있으면 그 사진들을, 없으면 대표 사진들을 다시 보정
+            targets = [pid for pid in ss.enhanced if pid not in ss.decided] or [g.representative for g in a.groups]
+            st.toast(f"'{ss.get('applied_text', '')}' 요청으로 {len(targets)}장 보정합니다")
+            run_enhance(targets)
         for msg in ss.skipped_files:
             st.warning(f"건너뜀 — {msg}")
         dup = sum(len(g.members) for g in a.groups if len(g.members) > 1)

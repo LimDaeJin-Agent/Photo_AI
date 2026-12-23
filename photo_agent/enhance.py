@@ -42,11 +42,15 @@ FLUX_PROMPT = ("Professionally retouch this exact photo. Keep the same compositi
 STYLE_EN = {"bright": ("brighter and airier", "darker and moodier"),
             "warm": ("warmer golden tones", "cooler blue tones"),
             "sat": ("more vivid colors", "softer muted colors"),
-            "sharp": ("crisper details", "softer gentle look")}
+            "sharp": ("crisper details", "softer gentle look"),
+            "contrast": ("more contrast and depth", "lower contrast, flatter light")}
 
 
-def _style_hint(request: str) -> str:
-    hints = [STYLE_EN[k][0 if v > 0 else 1] for k, v in parse_style(request).items() if v]
+def _style_hint(style: dict[str, float]) -> str:
+    hints = []
+    for k, v in style.items():
+        if abs(v) >= 0.3 and k in STYLE_EN:
+            hints.append(("slightly " if abs(v) < 0.7 else "") + STYLE_EN[k][0 if v > 0 else 1])
     return (" Make it " + ", ".join(hints) + ".") if hints else ""
 
 
@@ -147,11 +151,14 @@ STYLE_WORDS = {
     "warm": (["따뜻", "따듯", "노을", "warm"], ["시원", "차갑", "청량", "cool"]),
     "sat": (["생생", "선명한 색", "채도", "쨍", "vivid", "화사"], ["흐리게", "빈티지", "담백", "채도 낮"]),
     "sharp": (["선명", "또렷", "sharp", "디테일"], ["부드럽", "뽀샤", "soft"]),
+    "contrast": (["대비 강", "대비를 강", "입체", "강렬", "드라마틱", "콘트라스트"],
+                 ["대비 약", "대비를 약", "대비를 줄", "플랫"]),
 }
 
 
 def parse_style(request: str) -> dict[str, int]:
-    """보정 요청 글에서 방향을 읽는다. 예: '조금 더 화사하고 따뜻하게' → bright+1, warm+1, sat+1."""
+    """보정 요청 글에서 키워드로 방향을 읽는다. 예: '조금 더 화사하고 따뜻하게' → bright+1, warm+1, sat+1.
+    키워드가 없는 문장은 style_intent.interpret 가 유사도 검색으로 해석한다."""
     text = (request or "").lower()
     out = {}
     for key, (up, down) in STYLE_WORDS.items():
@@ -162,17 +169,19 @@ def parse_style(request: str) -> dict[str, int]:
 
 def basic_enhance(bgr: np.ndarray, progress: Progress | None = None,
                   span: tuple[float, float] = (0.0, 1.0), strength: float = 0.6,
-                  request: str = "") -> tuple[np.ndarray, list[str]]:
+                  request: str = "", style: dict[str, float] | None = None) -> tuple[np.ndarray, list[str]]:
     """기본 보정 (로컬, 무료).
 
     strength 0~1: 보정 강도. 0.3 은 은은하게, 0.6 은 확실히 티 나게, 1.0 은 강하게.
-    request: '화사하게·따뜻하게·시원하게·선명하게·부드럽게·생생하게' 같은 요청을 반영.
+    style: 보정 방향 {bright, warm, sat, sharp, contrast} (-1.5~1.5). style_intent.interpret 결과.
+           없으면 request 글에서 키워드로 읽는다.
     progress(비율 0~1, 단계 이름)는 span 구간 안에서 보고한다.
     """
     lo, hi = span
     report = (lambda f, msg: progress(lo + (hi - lo) * f, msg)) if progress else (lambda f, msg: None)
     s = float(np.clip(strength, 0.0, 1.0))
-    st = parse_style(request)
+    st = {"bright": 0.0, "warm": 0.0, "sat": 0.0, "sharp": 0.0, "contrast": 0.0}
+    st.update({k: float(v) for k, v in (style if style is not None else parse_style(request)).items()})
     steps = [f"강도 {round(s * 100)}%"]
 
     report(0.0, "화이트밸런스 맞추는 중")
@@ -190,14 +199,19 @@ def basic_enhance(bgr: np.ndarray, progress: Progress | None = None,
         steps.append(f"노출 감마 {gamma:.2f}")
 
     report(0.45, "대비 살리는 중")
-    out = local_contrast(out, clip=1.2 + 1.8 * s, blend=0.15 + 0.7 * s)
-    steps.append("대비(CLAHE)")
+    c = st["contrast"]
+    out = local_contrast(out, clip=max(1.0, (1.2 + 1.8 * s) * (1 + 0.4 * c)),
+                         blend=float(np.clip(0.15 + 0.7 * s + 0.15 * c, 0.05, 1.0)))
+    if c < -0.1:                                              # 대비 약하게: 중간 회색 쪽으로 살짝 모음
+        k = min(0.35, 0.2 * -c)
+        out = cv2.addWeighted(out, 1 - k, np.full_like(out, int(out.mean())), k, 0)
+    steps.append("대비(CLAHE)" + (f" {c:+.1f}" if abs(c) >= 0.1 else ""))
 
     report(0.6, "색감 다듬는 중")
     vib = 0.02 + 0.33 * s + 0.25 * st["sat"]
     out = vibrance(out, vib)
     steps.append(f"자연 채도 {vib:+.2f}")
-    if st["warm"]:
+    if abs(st["warm"]) >= 0.05:
         out = warmth(out, 0.06 * st["warm"])
         steps.append("따뜻하게" if st["warm"] > 0 else "시원하게")
 
@@ -209,10 +223,11 @@ def basic_enhance(bgr: np.ndarray, progress: Progress | None = None,
         steps.append(f"노이즈 제거(σ≈{sigma:.1f})")
 
     report(0.86, "선명도 높이는 중")
-    amount = (0.1 + 0.9 * s) * (1 + 0.5 * st["sharp"])
-    if st["sharp"] < 0:
+    amount = (0.1 + 0.9 * s) * (1 + 0.5 * max(0.0, st["sharp"]))
+    if st["sharp"] < -0.1:
+        k = min(0.4, 0.25 * -st["sharp"])
         soft = cv2.GaussianBlur(out, (0, 0), 2.0)
-        out = cv2.addWeighted(out, 0.75, soft, 0.25, 0)
+        out = cv2.addWeighted(out, 1 - k, soft, k, 0)
         steps.append("부드럽게")
     else:
         out = unsharp(out, amount=amount)
@@ -248,13 +263,13 @@ def _wait_with_progress(fn, progress: Progress | None, lo: float, hi: float, msg
                 progress(pct, f"{msg} ({time.monotonic() - start:.0f}초)")
 
 
-def _call_ai(editor: str, basic: np.ndarray, request: str, settings: Settings):
+def _call_ai(editor: str, basic: np.ndarray, request: str, style: dict[str, float], settings: Settings):
     if editor == "cloudflare":
         from . import cloudflare_client
-        prompt = FLUX_PROMPT + _style_hint(request)
+        prompt = FLUX_PROMPT + _style_hint(style)
         return cloudflare_client.edit_image(bgr_to_pil(basic), prompt, settings)
     prompt = AI_PROMPT + (f"\nUser request (apply only if it does not break the rules above): {request}"
-                          if request.strip() else "")
+                          if request.strip() else "") + _style_hint(style)
     return gemini_client.edit_image(bgr_to_pil(basic), prompt, settings)
 
 
@@ -266,14 +281,17 @@ def _shrink(arr: np.ndarray, long_side: int) -> np.ndarray:
 
 
 def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_request: str = "",
-            progress: Progress | None = None, strength: float = 0.6) -> EnhanceResult:
+            progress: Progress | None = None, strength: float = 0.6,
+            style: dict[str, float] | None = None) -> EnhanceResult:
     """사진 1장 보정. strength 0~1 = 보정 강도, extra_request = '화사하게' 같은 요청.
+    style = 요청을 해석한 보정 방향 (style_intent.interpret). 없으면 키워드로 읽는다.
     progress(비율 0~1, 단계 이름) 로 보정률을 알린다."""
     done = (lambda msg: progress(1.0, msg)) if progress else (lambda msg: None)
     editor = settings.ai_editor
     ai_on = bool(editor) and use_ai
+    style = {k: float(v) for k, v in (style if style is not None else parse_style(extra_request)).items()}
     basic, steps = basic_enhance(bgr, progress, (0.0, 0.3 if ai_on else 0.95),
-                                 strength=strength, request=extra_request)
+                                 strength=strength, request=extra_request, style=style)
     if not editor:
         done("완료 — 기본 보정")
         return EnhanceResult(basic, basic, "basic", "AI 보정 키 없음 — 기본 보정만 적용", steps=steps)
@@ -283,7 +301,7 @@ def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_requ
 
     label = settings.ai_editor_label
     try:
-        ai_pil = _wait_with_progress(lambda: _call_ai(editor, basic, extra_request, settings),
+        ai_pil = _wait_with_progress(lambda: _call_ai(editor, basic, extra_request, style, settings),
                                      progress, 0.3, 0.85, f"AI 리터칭 중 ({label})")
     except GeminiUnavailable as e:
         done("완료 — 기본 보정 (AI 실패)")

@@ -42,7 +42,7 @@ def test_request_words_applied_without_ai():
     rb = lambda x: x[:, :, 2].mean() - x[:, :, 0].mean()
     assert rb(warm) > rb(base) > rb(cool)
     assert bright.mean() > base.mean() + 3
-    assert parse_style("부드럽고 시원하게") == {"bright": 0, "warm": -1, "sat": 0, "sharp": -1}
+    assert parse_style("부드럽고 시원하게") == {"bright": 0, "warm": -1, "sat": 0, "sharp": -1, "contrast": 0}
 
 
 def test_ai_editor_choice():
