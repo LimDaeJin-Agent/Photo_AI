@@ -295,15 +295,17 @@ def enhance(bgr: np.ndarray, settings: Settings, use_ai: bool = True, extra_requ
     base_small = cv2.resize(basic, (ai.shape[1], ai.shape[0]), interpolation=cv2.INTER_AREA) \
         if abs(basic.shape[1] / basic.shape[0] - ai.shape[1] / ai.shape[0]) <= 0.03 else basic
     # Cloudflare 는 512px 미만 사진을 받아 다시 그리므로, 그 해상도에서 구도·얼굴이 같은지만 본다
-    check_side = 384 if editor == "cloudflare" else 768
-    g = guard.check(_shrink(base_small, check_side), _shrink(ai, check_side), settings)
+    # 실측(2026-12-23, 256px 비교): 구도 바뀐 결과 0.59~0.73, 구도 지킨 결과 0.79~0.90 → 기준 0.76
+    check_side, min_g = (256, 0.76) if editor == "cloudflare" else (768, None)
+    g = guard.check(_shrink(base_small, check_side), _shrink(ai, check_side), settings, min_global=min_g)
     if not g.passed:
         done("완료 — 기본 보정 (AI 결과 폐기)")
         return EnhanceResult(basic, basic, "basic", f"AI 결과 폐기: {g.reason}", g.checks, steps)
 
     if progress:
         progress(0.94, "원본 해상도로 톤 옮기는 중")
-    toned = transfer_tone(basic, ai, sigma_frac=100.0 if editor == "cloudflare" else 150.0)
+    # Cloudflare 결과는 작고(긴 변 496) 다시 그린 부분이 섞여 있으므로 굵은 색·톤 변화만 옮긴다
+    toned = transfer_tone(basic, ai, sigma_frac=60.0 if editor == "cloudflare" else 150.0)
     mix = 0.5 + 0.5 * float(np.clip(strength, 0, 1))      # 강도가 낮으면 AI 효과도 덜
     final = cv2.addWeighted(toned, mix, basic, 1 - mix, 0)
     steps.append(f"AI 리터칭 {label} (톤 이식 {round(mix * 100)}%)")

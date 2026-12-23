@@ -18,22 +18,29 @@ from .config import Settings
 from .gemini_client import GeminiUnavailable as AIUnavailable
 
 API = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"
-INPUT_MAX_SIDE = 504        # "512x512 보다 작아야" → 여유를 둔 값 (16의 배수)
-OUTPUT_LONG_SIDE = 1024
+INPUT_MAX_SIDE = 496        # "512x512 보다 작아야" → 여유를 둔 16의 배수
+# 실험 결과(2026-12-23): 결과 크기를 1024 로 키우면 FLUX 가 사진을 '다시 그려' 구도·얼굴이 바뀐다
+# (구조 유사도 0.49~0.76). 입력과 같은 크기로 받으면 구도가 유지된다 (0.95).
 
 
 def _round16(v: float) -> int:
-    return int(max(256, min(1920, round(v / 16) * 16)))
+    return int(max(256, min(1920, (int(v) // 16) * 16)))
 
 
-def output_size(w: int, h: int, long_side: int = OUTPUT_LONG_SIDE) -> tuple[int, int]:
-    scale = long_side / max(w, h)
-    return _round16(w * scale), _round16(h * scale)
-
-
-def _png_bytes(img: Image.Image) -> bytes:
+def input_image(img: Image.Image) -> Image.Image:
+    """Cloudflare 에 보낼 크기(긴 변 496, 16의 배수)로 줄인 사진."""
     small = img.copy()
     small.thumbnail((INPUT_MAX_SIDE, INPUT_MAX_SIDE), Image.Resampling.LANCZOS)
+    w, h = (small.width // 16) * 16, (small.height // 16) * 16
+    return small.crop((0, 0, max(16, w), max(16, h)))
+
+
+def output_size(w: int, h: int) -> tuple[int, int]:
+    """결과 크기 = 입력과 같은 크기 (최소 256)."""
+    return _round16(w), _round16(h)
+
+
+def _png_bytes(small: Image.Image) -> bytes:
     buf = io.BytesIO()
     small.save(buf, format="PNG")
     return buf.getvalue()
@@ -60,14 +67,15 @@ def edit_image(img: Image.Image, prompt: str, settings: Settings, timeout: float
     if not settings.has_cloudflare:
         raise AIUnavailable("CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN 이 없습니다.")
     import httpx
-    w, h = output_size(*img.size)
+    small = input_image(img)
+    w, h = output_size(*small.size)
     url = API.format(account=settings.cloudflare_account_id, model=settings.cloudflare_image_model)
     try:
         resp = httpx.post(
             url,
             headers={"Authorization": f"Bearer {settings.cloudflare_api_token}"},
             data={"prompt": prompt, "width": str(w), "height": str(h)},
-            files={"input_image_0": ("photo.png", _png_bytes(img), "image/png")},
+            files={"input_image_0": ("photo.png", _png_bytes(small), "image/png")},
             timeout=timeout,
         )
     except httpx.HTTPError as e:

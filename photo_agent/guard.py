@@ -48,8 +48,10 @@ def structure_similarity(a: np.ndarray, b: np.ndarray, max_side: int = 512) -> f
     return float(np.clip(s[mask].mean() if mask.any() else s.mean(), 0, 1))
 
 
-def check(original: np.ndarray, candidate: np.ndarray, settings: Settings) -> GuardResult:
-    """original 과 candidate 는 같은 크기의 BGR 이미지."""
+def check(original: np.ndarray, candidate: np.ndarray, settings: Settings,
+          min_global: float | None = None) -> GuardResult:
+    """original 과 candidate 는 같은 크기의 BGR 이미지. min_global 로 전체 구조 기준을 바꿀 수 있다."""
+    min_g = settings.min_global_ssim if min_global is None else min_global
     oh, ow = original.shape[:2]
     ch, cw = candidate.shape[:2]
     if abs(ow / oh - cw / ch) > 0.03:
@@ -60,8 +62,8 @@ def check(original: np.ndarray, candidate: np.ndarray, settings: Settings) -> Gu
     checks: dict = {}
     g = structure_similarity(original, candidate)
     checks["global_structure"] = round(g, 3)
-    if g < settings.min_global_ssim:
-        return GuardResult(False, f"전체 구도·형태 변화가 큼 ({g:.2f} < {settings.min_global_ssim})", checks)
+    if g < min_g:
+        return GuardResult(False, f"전체 구도·형태 변화가 큼 ({g:.2f} < {min_g})", checks)
 
     faces = detect_faces(original, settings.models_dir)
     face_scores = []

@@ -54,10 +54,11 @@ def test_ai_editor_choice():
     assert get_settings().ai_editor is None
 
 
-def test_output_size_keeps_aspect():
-    w, h = cloudflare_client.output_size(4000, 3000)
-    assert max(w, h) == 1024 and w % 16 == 0 and h % 16 == 0
-    assert abs(w / h - 4 / 3) < 0.02
+def test_cloudflare_sizes_keep_aspect_and_match_input():
+    small = cloudflare_client.input_image(Image.new("RGB", (4000, 3000)))
+    assert max(small.size) < 512 and small.width % 16 == 0 and small.height % 16 == 0
+    assert abs(small.width / small.height - 4 / 3) < 0.02
+    assert cloudflare_client.output_size(*small.size) == small.size     # 결과 = 입력 크기
 
 
 class _Resp:
